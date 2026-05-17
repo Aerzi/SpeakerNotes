@@ -14,7 +14,8 @@ import {
   UploadCloud,
   FileUp,
   X,
-  Eye
+  Eye,
+  Map
 } from 'lucide-vue-next'
 import { extractTextFromPPTX } from './utils/pptxParser'
 import { PromptManager } from './utils/promptManager'
@@ -50,9 +51,20 @@ const pipelineSteps = [
 const currentStepIndex = ref(-1)
 const isGenerating = ref(false)
 const isPptxRendering = ref(false) // 新增：PPT 渲染加载状态
+const globalStoryline = ref('') // 新增：全局讲述思路
 
 // Generated Notes State
 const generatedNotes = ref({})
+
+// 辅助函数：获取页面类型
+const getPageType = (slide, index, total) => {
+  if (index === 0) return 'cover'
+  if (index === total - 1) return 'ending'
+  const text = slide.content || ''
+  if (text.includes('目录') || text.toLowerCase().includes('agenda')) return 'toc'
+  if (text.length < 50 && (text.includes('章') || text.includes('部分') || text.includes('01') || text.includes('02') || text.includes('03') || text.includes('04'))) return 'section'
+  return 'content'
+}
 
 // Handle File Upload
 const handleFileUpload = async (event) => {
@@ -82,8 +94,15 @@ const handleFileUpload = async (event) => {
       throw new Error('未能从文件中提取到幻灯片')
     }
 
-    slides.value = extractedSlides
-    activeSlideId.value = extractedSlides[0].id
+    // 提前进行页面类型判断
+    slides.value = extractedSlides.map((s, index) => {
+      return {
+        ...s,
+        pageType: getPageType(s, index, extractedSlides.length)
+      }
+    })
+    
+    activeSlideId.value = slides.value[0].id
     
     // Initialize generated notes state
     const notesState = {}
@@ -108,6 +127,7 @@ const resetUpload = () => {
   slides.value = []
   generatedNotes.value = {}
   currentStepIndex.value = -1
+  globalStoryline.value = ''
   if (pptxUrl.value) {
     URL.revokeObjectURL(pptxUrl.value)
     pptxUrl.value = ''
@@ -177,48 +197,70 @@ const startGeneration = async () => {
   try {
     // 1. Planner Agent
     currentStepIndex.value = 1
+    globalStoryline.value = '正在思考全局讲述思路...'
     const fullPptText = slides.value.map(s => `第${s.id}页: ${s.content}`).join('\n')
     const plannerPrompt = PromptManager.getPlannerPrompt(fullPptText, userParams)
     console.log('=== [Planner Agent] 发送请求 ===')
     const globalPlan = await callLLM(plannerPrompt, true)
     console.log('=== [Planner Agent] 返回结果 ===\n', globalPlan)
     
-    // 2. Generator Agent
+    // 保存全局讲述思路供 UI 展示
+    globalStoryline.value = globalPlan.global_storyline || globalPlan.narrative_arc || '已生成全局规划...'
+    
+    // 2. Generator Agent (并发生成 + 上下文增强)
     currentStepIndex.value = 2
-    for (const s of slides.value) {
-      const generatorPrompt = PromptManager.getGeneratorPrompt(s.content, s.id, globalPlan, userParams)
-      console.log(`=== [Generator Agent] 第${s.id}页 发送请求 ===`)
-      const text = await callLLM(generatorPrompt)
-      generatedNotes.value[s.id].text = text
-    }
-
-    // 3. Reviewer Agent
-    currentStepIndex.value = 3
-    for (const s of slides.value) {
-      const reviewerPrompt = PromptManager.getReviewerPrompt(s.content, generatedNotes.value[s.id].text, globalPlan)
-      console.log(`=== [Reviewer Agent] 第${s.id}页 发送请求 ===`)
-      const report = await callLLM(reviewerPrompt, true)
+    console.log('=== [Generator Agent] 并发发送请求 ===')
+    
+    const generatePromises = slides.value.map((s, index) => {
+      // 提取上下文窗口（上一页和下一页）
+      const prevSlide = index > 0 ? slides.value[index - 1] : null
+      const nextSlide = index < slides.value.length - 1 ? slides.value[index + 1] : null
       
-      generatedNotes.value[s.id].score = report.total_score || 80
-      generatedNotes.value[s.id].feedback = report.feedback || '无反馈'
-      generatedNotes.value[s.id].needs_polish = report.needs_polish || (report.total_score < 85)
-      generatedNotes.value[s.id].reviewReport = report
-    }
+      // 使用提前识别好的页面类型
+      const pageType = s.pageType
+      
+      const generatorPrompt = PromptManager.getGeneratorPrompt(s, prevSlide, nextSlide, globalPlan, userParams, pageType)
+      
+      return callLLM(generatorPrompt).then(text => {
+        generatedNotes.value[s.id].text = text
+      })
+    })
+    await Promise.all(generatePromises)
 
-    // 4. Polisher Agent
+    // 3. Reviewer Agent (并发评审)
+    currentStepIndex.value = 3
+    console.log('=== [Reviewer Agent] 并发发送请求 ===')
+    
+    const reviewPromises = slides.value.map(s => {
+      const reviewerPrompt = PromptManager.getReviewerPrompt(s.content, generatedNotes.value[s.id].text, globalPlan)
+      
+      return callLLM(reviewerPrompt, true).then(report => {
+        generatedNotes.value[s.id].score = report.total_score || 80
+        generatedNotes.value[s.id].feedback = report.feedback || '无反馈'
+        generatedNotes.value[s.id].needs_polish = report.needs_polish || (report.total_score < 85)
+        generatedNotes.value[s.id].reviewReport = report
+      })
+    })
+    await Promise.all(reviewPromises)
+
+    // 4. Polisher Agent (并发润色)
     currentStepIndex.value = 4
-    for (const s of slides.value) {
+    console.log('=== [Polisher Agent] 并发发送请求 ===')
+    
+    const polishPromises = slides.value.map(s => {
       if (generatedNotes.value[s.id].needs_polish || generatedNotes.value[s.id].score < 85) {
         const polisherPrompt = PromptManager.getPolisherPrompt(s.content, generatedNotes.value[s.id].text, generatedNotes.value[s.id].reviewReport)
-        console.log(`=== [Polisher Agent] 第${s.id}页 发送请求 ===`)
-        const text = await callLLM(polisherPrompt)
         
-        generatedNotes.value[s.id].text = text
-        generatedNotes.value[s.id].polishCount += 1
-        generatedNotes.value[s.id].score = Math.min(100, generatedNotes.value[s.id].score + 10)
-        generatedNotes.value[s.id].feedback = '已完成润色，质量达标。'
+        return callLLM(polisherPrompt).then(text => {
+          generatedNotes.value[s.id].text = text
+          generatedNotes.value[s.id].polishCount += 1
+          generatedNotes.value[s.id].score = Math.min(100, generatedNotes.value[s.id].score + 10)
+          generatedNotes.value[s.id].feedback = '已完成润色，质量达标。'
+        })
       }
-    }
+      return Promise.resolve()
+    })
+    await Promise.all(polishPromises)
 
     // 5. Export
     currentStepIndex.value = 5 // Done
@@ -434,6 +476,14 @@ const polishCurrentPage = async () => {
                   <FileText class="w-4 h-4 text-blue-600" />
                   <span class="text-sm font-medium text-gray-600">底层文本提取</span>
                 </div>
+                <div class="flex space-x-2">
+                  <span class="text-xs text-purple-600 bg-purple-50 px-2 py-0.5 rounded border border-purple-200 font-medium">
+                    类型: {{ activeSlide.pageType }}
+                  </span>
+                  <span class="text-xs text-gray-400 bg-white px-2 py-0.5 rounded border border-gray-200">
+                    第 {{ activeSlide.id }} 页
+                  </span>
+                </div>
               </div>
               <div class="overflow-hidden bg-gray-100 relative flex items-center justify-center p-4">
                 <div class="w-full aspect-video bg-white shadow-sm border border-gray-200 relative overflow-y-auto p-4">
@@ -444,6 +494,18 @@ const polishCurrentPage = async () => {
             
             <!-- Agent Pipeline Status -->
             <div class="bg-white rounded-xl border border-gray-200 shadow-sm p-4 lg:p-5 flex flex-col flex-shrink-0">
+              
+              <!-- 全局讲述思路展示区 -->
+              <div v-if="globalStoryline" class="mb-4">
+                <h3 class="text-sm font-bold text-gray-800 mb-2 flex items-center">
+                  <Map class="w-4 h-4 mr-2 text-blue-500" />
+                  全局讲述思路 (Planner Output)
+                </h3>
+                <div class="text-xs text-gray-600 leading-relaxed bg-blue-50 p-3 rounded-lg border border-blue-100 max-h-32 overflow-y-auto">
+                  {{ globalStoryline }}
+                </div>
+              </div>
+
               <h3 class="text-sm font-bold text-gray-800 mb-3 lg:mb-4 flex items-center">
                 <Wand2 class="w-4 h-4 mr-2 text-purple-500" />
                 Agent 协作流水线状态
